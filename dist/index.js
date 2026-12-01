@@ -151,15 +151,19 @@ function createResilientClient(config, dependencies = {}) {
   const random = dependencies.random || Math.random;
   const warn = dependencies.warn || console.warn;
   const {provider, apiKey, model, apiUrl} = config;
+  const maxAttempts = 4;
   const client = factory({provider, apiKey, model, apiUrl});
   return {async generateContent(input) {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try { return await client.generateContent(input); }
       catch (error) {
         const diagnostic = safeError(error);
-        if (attempt === 1 || !(diagnostic.status === 429 || diagnostic.status >= 500)) throw diagnostic;
-        const delay = 1000 + Math.floor(random() * 1000);
-        warn(`AI temporarily unavailable; retrying the selected model after ${delay}ms (attempt 2/2).`);
+        if (attempt === maxAttempts - 1 || !(diagnostic.status === 429 || diagnostic.status >= 500)) throw diagnostic;
+        const retry = attempt + 1;
+        const base = diagnostic.status === 429 ? 30000 : 1000;
+        const ceiling = Math.min(30000, base * (2 ** (retry - 1)));
+        const delay = Math.floor(ceiling / 2 + random() * ceiling / 2);
+        warn(`AI temporarily unavailable; retrying the selected model after ${delay}ms (attempt ${attempt + 2}/${maxAttempts}).`);
         await sleep(delay);
       }
     }
@@ -2462,7 +2466,8 @@ const fs = __nccwpck_require__(3024);
 // Read the task produced by THIS scan, not the last successful project analysis.
 async function readSonarResults({token, projectKey, scanStatus, scanReason, head, prNumber,
   taskFile = '.aq-sonar/report-task.txt', fetchImpl = fetch,
-  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), attempts = 15}) {
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), random = Math.random,
+  attempts = 15, requestAttempts = 4}) {
   const result = {passed: null, status: 'unavailable', metrics: {}, issues: []};
   if (scanStatus === 'skipped') return {...result, skipped:true, error:'The workflow skipped the scan for this pull request.'};
   if (scanStatus === 'failure' && scanReason === 'automatic_analysis_enabled') {
@@ -2481,9 +2486,20 @@ async function readSonarResults({token, projectKey, scanStatus, scanReason, head
       // Never follow an artifact-supplied URL or redirect with the token.
       const url = new URL('https://sonarcloud.io/api/' + route);
       url.search = new URLSearchParams(params).toString();
-      const response = await fetchImpl(url, {headers: {Authorization: `Bearer ${token}`}, redirect: 'error', signal: AbortSignal.timeout(10000)});
-      if (!response.ok) throw new Error();
-      return response.json();
+      for (let attempt = 0; attempt < requestAttempts; attempt++) {
+        let response;
+        try {
+          response = await fetchImpl(url, {headers: {Authorization: `Bearer ${token}`}, redirect: 'error', signal: AbortSignal.timeout(10000)});
+        } catch {
+          if (attempt === requestAttempts - 1) throw new Error();
+        }
+        if (response?.ok) return response.json();
+        if (response && response.status !== 429 && response.status < 500) throw new Error();
+        if (attempt === requestAttempts - 1) throw new Error();
+        const ceiling = Math.min(8000, 1000 * (2 ** attempt));
+        await sleep(Math.floor(ceiling / 2 + random() * ceiling / 2));
+      }
+      throw new Error();
     };
     let task;
     for (let i = 0; i < attempts; i++) {
@@ -2492,7 +2508,7 @@ async function readSonarResults({token, projectKey, scanStatus, scanReason, head
       if (['FAILED', 'CANCELED'].includes(task.status)) return {...result, error: 'SonarCloud analysis failed or was canceled. See the sonar job and SonarCloud background task.'};
       if (task.status === 'SUCCESS') break;
       if (!['PENDING', 'IN_PROGRESS'].includes(task.status)) throw new Error();
-      if (i < attempts - 1) await sleep(5000);
+      if (i < attempts - 1) await sleep(Math.floor(4500 + random() * 1000));
     }
     if (task.status !== 'SUCCESS' || !task.analysisId) return {...result, error: 'SonarCloud analysis is still pending; no confirmed Quality Gate result.'};
     // CE additional fields bind the analysis to the source revision when supplied.

@@ -1,8 +1,15 @@
 # AI outages and incomplete reports
 
 The Action uses only the model selected by the user. HTTP 429 and 5xx responses
-receive one retry after approximately 1–2 seconds (two attempts total). It never
+receive up to three retries (four attempts total) with exponential backoff and
+jitter. HTTP 429 starts with a longer delay; HTTP 5xx starts around one second. It never
 switches models or providers. Other errors are reported without additional retries.
+
+Each SonarCloud API request also gets up to four attempts for transient network,
+HTTP 429, and 5xx failures, using exponential backoff with jitter. Sonar task
+completion polling remains separate: it checks up to 15 times with a randomized
+interval around five seconds between pending checks. Non-transient HTTP errors
+are not retried.
 
 AI requests have no Action-defined timeout or shared retry deadline. A pending
 request waits for a response until canceled or ended by the provider/platform.
