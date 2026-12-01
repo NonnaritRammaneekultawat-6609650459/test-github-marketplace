@@ -1,5 +1,5 @@
 /**
- * High-level math utilities that depend on the core math module.
+ * High-level math utilities that depend on the core math modulesss.
  ****/
 //Gin
 const math = require('./math');
