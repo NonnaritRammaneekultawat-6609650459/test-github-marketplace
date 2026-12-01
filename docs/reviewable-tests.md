@@ -12,6 +12,12 @@ New installations use three isolated jobs for both JavaScript/Jest and AngularJS
    and result artifact, publishes reports, and saves generated test files to the
    same PR branch using GitHub APIs. `persist_tests: true` enables this behavior.
 
+For JavaScript, generation includes changed `src/**/*.js` files and source files
+under `src/` that statically import a changed file. The generation artifact keeps
+`changedFiles` and `relatedFiles` separate; both groups receive generated tests and
+are included in per-file coverage and cyclomatic complexity. The report labels the
+two groups separately. The action caps the combined scope at 20 source files.
+
 The report job needs `contents: write`, `pull-requests: write`, and `checks: write`.
 Organization/repository policies or branch protections can deny these operations;
 failures are reported, never bypassed. There is no direct push to the default branch,

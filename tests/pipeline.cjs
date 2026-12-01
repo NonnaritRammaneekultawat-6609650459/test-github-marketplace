@@ -112,7 +112,9 @@ test('isolated JavaScript phases generate reviewable tests and run real Jest cov
     fs.writeFileSync('jest.config.cjs',"module.exports={collectCoverageFrom:['src/**/*.js'],testEnvironment:'node'};");
     fs.writeFileSync('config_cov.json',JSON.stringify({global:80,files:{}}));
     fs.symlinkSync(path.join(original,'node_modules'),path.join(root,'node_modules'),'junction');
-    const api=async route=>({encoding:'base64',content:fs.readFileSync(route.includes('config_cov')?'config_cov.json':'src/math.js').toString('base64')});
+    const api=async route=>route==='/repos/user/app/git/trees/head?recursive=1'
+      ? {truncated:false,tree:[{type:'blob',path:'src/math.js'}]}
+      : ({encoding:'base64',content:fs.readFileSync(route.includes('config_cov')?'config_cov.json':'src/math.js').toString('base64')});
     const options={api,repository:'user/app',head:'head',files:[{filename:'src/math.js',status:'modified'}],
       classify:async()=>({review:{status:'clean',findings:'clean'}}),
       generateText:async()=>"const sum=require('../../src/math'); test('adds',()=>expect(sum(1,2)).toBe(3));",template:'{{code}} {{relative_path}}'};

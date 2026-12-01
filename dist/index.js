@@ -1372,6 +1372,8 @@ async function run() {
   const STATE_FILE = '.gate-state.json';
   let summary = {
     head: github.context.payload.pull_request?.head?.sha || process.env.GITHUB_SHA,
+    changedFiles: [],
+    relatedFiles: [],
     modifiedFiles: [],
     classifications: {},
     audit: null,
@@ -1410,11 +1412,14 @@ async function run() {
       }
     } else {
       let modifiedFiles = [];
+      let changedFiles = [];
+      let relatedFiles = [];
       const targetFile = process.argv[2] && !process.argv[2].startsWith('--') ? process.argv[2] : null;
 
       if (targetFile) {
         if (fs.existsSync(targetFile)) {
           console.log(`--- Using targeted file: ${targetFile} ---`);
+          changedFiles = [targetFile];
           modifiedFiles = [targetFile];
         } else {
           console.error(`Error: Targeted file ${targetFile} not found.`);
@@ -1432,8 +1437,12 @@ async function run() {
 
         // Expand list to include files that depend on the modified ones
         modifiedFiles = getRelatedFiles(directModifiedFiles);
+        changedFiles = directModifiedFiles;
+        relatedFiles = modifiedFiles.filter(file => !directModifiedFiles.includes(file));
       }
 
+      summary.changedFiles = changedFiles;
+      summary.relatedFiles = relatedFiles;
       summary.modifiedFiles = modifiedFiles;
       console.log(`Files to process (Modified + Related): ${modifiedFiles.join(', ')}`);
 
@@ -1723,6 +1732,8 @@ async function runJavaScriptPhases() {
     const data = jsPhases.read(head);
 
     summary.classifications = data.classifications;
+    summary.changedFiles = data.changedFiles || data.modifiedFiles;
+    summary.relatedFiles = data.relatedFiles || [];
     summary.modifiedFiles = data.modifiedFiles;
     summary.testsGenerated = Object.keys(data.files).length;
     summary.aiErrors = [...(data.aiErrors || []), ...(summary.aiErrors || [])];
@@ -1738,7 +1749,7 @@ async function runJavaScriptPhases() {
       await recordCheck(githubAPI(), repository, head, summary.success ? 'success' : 'failure', 'No new tests were generated. See workflow reports for test and coverage evidence.');
     }
   } catch (error) {
-    summary ||= { head, framework: 'javascript', modifiedFiles: [], classifications: {}, testsGenerated: 0, aiErrors: [], success: false };
+    summary ||= { head, framework: 'javascript', changedFiles: [], relatedFiles: [], modifiedFiles: [], classifications: {}, testsGenerated: 0, aiErrors: [], success: false };
     summary.success = false;
     summary.aiErrors ||= [];
     summary.aiErrors.push(error.status ? `GitHub operation failed (${error.status}); tests may not have been saved.` : error.message);
@@ -1878,6 +1889,65 @@ const {measureFiles} = __nccwpck_require__(2886);
 const dir = '.aq-generated';
 const manifestPath = path.join(dir,'javascript.json');
 const MAX_SPEC_BYTES = 20000;
+const MAX_SCOPED_FILES = 20;
+const MAX_SOURCE_CANDIDATES = 1000;
+
+function resolveLocalImport(importer, specifier, knownFiles) {
+  if (typeof specifier !== 'string' || !specifier.startsWith('.')) return null;
+  const base = path.posix.normalize(path.posix.join(path.posix.dirname(importer),specifier));
+  for (const candidate of [base,base+'.js',base+'/index.js']) if (knownFiles.has(candidate)) return candidate;
+  return null;
+}
+
+function importedFiles(code, importer, knownFiles) {
+  const ast = parser.parse(code,{sourceType:'unambiguous',plugins:['jsx']});
+  const dependencies = new Set();
+  function visit(node) {
+    if (!node || typeof node !== 'object') return;
+    let source = null;
+    if (['ImportDeclaration','ExportNamedDeclaration','ExportAllDeclaration'].includes(node.type)) source=node.source;
+    else if (node.type === 'ImportExpression') source=node.source;
+    else if (node.type === 'CallExpression' && node.callee?.type === 'Import') source=node.arguments?.[0];
+    else if (node.type === 'CallExpression' && node.callee?.type === 'Identifier' && node.callee.name === 'require') source=node.arguments?.[0];
+    if (source?.type === 'StringLiteral') {
+      const resolved=resolveLocalImport(importer,source.value,knownFiles);
+      if (resolved) dependencies.add(resolved);
+    }
+    for (const [key,value] of Object.entries(node)) {
+      if (['loc','start','end','tokens','comments'].includes(key)) continue;
+      if (value && typeof value === 'object') {
+        if (Array.isArray(value)) value.forEach(visit);
+        else if (typeof value.type === 'string') visit(value);
+      }
+    }
+  }
+  visit(ast.program);
+  return dependencies;
+}
+
+async function findRelatedFiles(api,repository,head,changedFiles) {
+  if (!changedFiles.length) return [];
+  const response=await api(`/repos/${repository}/git/trees/${head}?recursive=1`);
+  if (!Array.isArray(response.tree) || response.truncated) throw new Error('Could not scan the complete source tree for related files.');
+  const candidates=response.tree.filter(item=>item.type==='blob' && /^src\/.*\.js$/.test(item.path) && !/\.(test|spec)\.js$/.test(item.path) && !changedFiles.includes(item.path)).map(item=>item.path).sort();
+  if (candidates.length > MAX_SOURCE_CANDIDATES) throw new Error('Too many source files to scan for related imports.');
+  const changedSet=new Set(changedFiles);
+  const knownFiles=new Set([...changedFiles,...candidates]);
+  const related=[];
+  for (const filename of candidates) {
+    const encoded=filename.split('/').map(encodeURIComponent).join('/');
+    const blob=await api(`/repos/${repository}/contents/${encoded}?ref=${head}`);
+    if (blob.encoding!=='base64' || typeof blob.content!=='string') throw new Error('Could not read a source file while scanning related imports.');
+    const code=Buffer.from(blob.content,'base64').toString('utf8');
+    try {
+      if ([...importedFiles(code,filename,knownFiles)].some(file=>changedSet.has(file))) related.push(filename);
+    } catch {
+      // A file with unsupported or invalid syntax cannot be safely classified as a dependency.
+    }
+  }
+  if (changedFiles.length + related.length > MAX_SCOPED_FILES) throw new Error('Changed and related source files exceed the 20-file limit; split the PR.');
+  return related;
+}
 
 async function readSpecContext(api,repository,head,sourcePath) {
   const sourceSpecPath='docs/specs/'+sourcePath.replace(/\.js$/,'.md');
@@ -1935,8 +2005,11 @@ function fixSourceImportPaths(testCode, testPath, sourcePath) {
 function read(head) {
   if (fs.statSync(manifestPath).size > 2*1024*1024) throw new Error('Oversized generation artifact');
   const data = JSON.parse(fs.readFileSync(manifestPath,'utf8'));
-  if (data.version !== 1 || data.head !== head || data.framework !== 'javascript' || !data.files || Object.keys(data.files).length > 20) throw new Error('Invalid generation artifact or stale commit');
+  if (data.version !== 1 || data.head !== head || data.framework !== 'javascript' || !data.files || Object.keys(data.files).length > MAX_SCOPED_FILES) throw new Error('Invalid generation artifact or stale commit');
   for (const [name,text] of Object.entries(data.files)) if (!/^Test\/quality-gate\/[a-f0-9]{16}\.test\.js$/.test(name) || typeof text !== 'string' || !text.startsWith(MARKER) || text.length > 100000) throw new Error('Invalid generated test file');
+  if (data.changedFiles && (!Array.isArray(data.changedFiles) || data.changedFiles.some(file=>typeof file!=='string'))) throw new Error('Invalid changed-file list');
+  if (data.relatedFiles && (!Array.isArray(data.relatedFiles) || data.relatedFiles.some(file=>typeof file!=='string'))) throw new Error('Invalid related-file list');
+  if (data.modifiedFiles && (!Array.isArray(data.modifiedFiles) || data.modifiedFiles.some(file=>typeof file!=='string'))) throw new Error('Invalid analyzed-file list');
   return data;
 }
 
@@ -1956,31 +2029,34 @@ function coverageTarget(config, file, classification) {
 }
 
 async function generate({api,repository,head,files,classify,generateText,template}) {
-  const data = {version:1,framework:'javascript',head,status:'unavailable',files:{},classifications:{},modifiedFiles:[],aiErrors:[]};
+  const data = {version:1,framework:'javascript',head,status:'unavailable',files:{},classifications:{},changedFiles:[],relatedFiles:[],modifiedFiles:[],aiErrors:[]};
   try {
     const source = files.filter(f=>f.status !== 'removed' && /^src\/.*\.js$/.test(f.filename) && !/\.(test|spec)\.js$/.test(f.filename));
     if (source.length > 20) throw new Error('Too many changed source files; split the PR');
     const configFile = await api(`/repos/${repository}/contents/config_cov.json?ref=${head}`);
     data.config = JSON.parse(Buffer.from(configFile.content,'base64').toString('utf8'));
     if (data.config.files && (typeof data.config.files !== 'object' || Array.isArray(data.config.files) || Object.values(data.config.files).some(n=>!Number.isInteger(n)||n<1||n>100))) throw new Error('Invalid per-file coverage config');
+    data.changedFiles=source.map(file=>file.filename);
     if (!source.length) { data.status='existing'; return data; }
-    for (const file of source) {
-      const blob = await api(`/repos/${repository}/contents/${file.filename}?ref=${head}`);
+    data.relatedFiles=await findRelatedFiles(api,repository,head,data.changedFiles);
+    data.modifiedFiles=[...data.changedFiles,...data.relatedFiles];
+    for (const filename of data.modifiedFiles) {
+      const encoded=filename.split('/').map(encodeURIComponent).join('/');
+      const blob = await api(`/repos/${repository}/contents/${encoded}?ref=${head}`);
       const code = Buffer.from(blob.content,'base64').toString('utf8');
       if (Buffer.byteLength(code) > 40000) throw new Error('Source exceeds AI context limit');
-      data.modifiedFiles.push(file.filename);
-      const classification = await classify(file.filename,code);
-      classification.targetCoverage = coverageTarget(data.config,file.filename,classification).required;
-      data.classifications[file.filename] = classification;
-      const name = 'Test/quality-gate/'+createHash('sha256').update(file.filename).digest('hex').slice(0,16)+'.test.js';
-      let relative = path.posix.relative(path.posix.dirname(name),file.filename);
+      const classification = await classify(filename,code);
+      classification.targetCoverage = coverageTarget(data.config,filename,classification).required;
+      data.classifications[filename] = classification;
+      const name = 'Test/quality-gate/'+createHash('sha256').update(filename).digest('hex').slice(0,16)+'.test.js';
+      let relative = path.posix.relative(path.posix.dirname(name),filename);
       if (!relative.startsWith('.')) relative='./'+relative;
-      const specContext=await readSpecContext(api,repository,head,file.filename);
-      const prompt = template.replaceAll('{{source_file}}',file.filename).replaceAll('{{relative_path}}',relative)
+      const specContext=await readSpecContext(api,repository,head,filename);
+      const prompt = template.replaceAll('{{source_file}}',filename).replaceAll('{{relative_path}}',relative)
         .replaceAll('{{code}}',code).replace('{{classification}}',JSON.stringify(classification))
         .replace('{{spec_context}}',specContext).replace('{{target_coverage}}',String(classification.targetCoverage));
       let text = (await generateText(prompt)).trim().replace(/^```(?:javascript|js)?\s*\n?/,'').replace(/\n?```$/,'');
-      text = fixSourceImportPaths(text,name,file.filename);
+      text = fixSourceImportPaths(text,name,filename);
       new vm.Script(text); // Parse, never execute with AI credentials.
       if (!/\b(test|it|describe)(?:\.(each|only|skip))?\s*\(/.test(text)) throw new Error('AI output has no Jest tests');
       data.files[name]=MARKER+text+'\n';
@@ -1995,11 +2071,11 @@ async function generate({api,repository,head,files,classify,generateText,templat
 }
 
 function checks(head,installStatus,audit) {
-  const summary = {framework:'javascript',head,modifiedFiles:[],classifications:{},testsGenerated:0,
+  const summary = {framework:'javascript',head,changedFiles:[],relatedFiles:[],modifiedFiles:[],classifications:{},testsGenerated:0,
     tests:{status:'unavailable'},jestPassed:false,coverageMet:false,coverage:{},audit:null,aiErrors:[],success:false,startTime:Date.now()};
   try {
     const data = read(head);
-    Object.assign(summary,{modifiedFiles:data.modifiedFiles,classifications:data.classifications,aiErrors:data.aiErrors,testsGenerated:Object.keys(data.files).length});
+    Object.assign(summary,{changedFiles:data.changedFiles || data.modifiedFiles,relatedFiles:data.relatedFiles || [],modifiedFiles:data.modifiedFiles || data.changedFiles || [],classifications:data.classifications,aiErrors:data.aiErrors,testsGenerated:Object.keys(data.files).length});
     summary.install={status:installStatus==='success'?'passed':'failed'};
     summary.testOrigin=data.status==='existing'?'existing':'generated';
     summary.reviewSkipped=data.status==='existing';
@@ -2246,12 +2322,14 @@ function testReport(s, run, repo) {
     name:m[2], status:/# (SKIP|TODO)/i.test(m[2]) ? 'skipped' : m[1] === 'ok' ? 'passed' : 'failed'
   }));
   const reportStatus = s.runner === 'Jest' && status === 'passed' && coverage?.status === 'failed' ? 'failed' : status;
+  const scopedCoverage = s.runner === 'Jest';
   const sections = ['## 🧪 Test Results & Coverage · ' + label(reportStatus),
     '> **Test files** · ' + links,
     '**Analyzed commit** · '+cell(s.head),
     '**Overall PR result** · ' + label(s.success ? 'passed' : 'failed'),
     '**Runner** · ' + cell(s.runner || 'Node + jsdom') + ' · ' +
       ['passed','failed','skipped'].map(key => (t[key] ?? '—') + ' ' + key).join(' · ')];
+  if (s.scopeReport) sections.push(s.scopeReport);
   if (cases.length) sections.push(table(['Test case','Expected','Actual','Result','Failure details'], cases.slice(0,30).map(c => [c.name,c.expected,c.actual,label(c.status),c.detail])));
   if (s.runner === 'Jest' && coverage) {
     const pct = value => Number.isFinite(value) ? value + '%' : '—';
@@ -2265,10 +2343,14 @@ function testReport(s, run, repo) {
       const measured = Number.isFinite(actual) && Number.isFinite(required);
       const passed = measured && actual >= required;
       const importance = ({critical:'Critical',high:'High',medium:'Medium',low:'Low'})[metric.importance] || 'Unavailable';
-      rows.push([file,importance,pct(actual),pct(required),metric.source,label(measured ? passed ? 'passed':'failed' : 'unavailable')]);
+      rows.push(scopedCoverage
+        ? [file,metric.scope,importance,pct(actual),pct(required),metric.source,label(measured ? passed ? 'passed':'failed' : 'unavailable')]
+        : [file,importance,pct(actual),pct(required),metric.source,label(measured ? passed ? 'passed':'failed' : 'unavailable')]);
       if (measured && !passed) failures.push(file + ' is ' + Number((required-actual).toFixed(2)) + ' percentage points below its required coverage.');
     }
-    if (rows.length) sections.push('### Coverage by file\n\n' + table(['File','AI Importance','Measured','Required','Threshold Source','Result'],rows));
+    if (rows.length) sections.push('### Coverage by file\n\n' + table(scopedCoverage
+      ? ['File','Scope','AI Importance','Measured','Required','Threshold Source','Result']
+      : ['File','AI Importance','Measured','Required','Threshold Source','Result'],rows));
     if (failures.length) sections.push('**Blocking coverage conditions**\n\n' + bullets(failures));
   } else sections.push(table(['Coverage','Measured','Minimum','Result'], [
     ['Statements',coverage?.metrics?.statements?.pct == null ? '—' : coverage.metrics.statements.pct + '%',
@@ -2283,10 +2365,14 @@ function testReport(s, run, repo) {
 
 function complexityReport(metric) {
   const files = Object.entries(metric?.files || {});
-  const rows = files.flatMap(([file,m]) => (m.functions || []).map(f => [file+' · '+f.name+' (L'+f.line+')',f.complexity,f.required,label(f.pass?'passed':'failed')]));
+  const scoped = files.some(([,m])=>m.scope);
+  const rows = files.flatMap(([file,m]) => (m.functions || []).map(f => scoped
+    ? [file+' · '+f.name+' (L'+f.line+')',m.scope,f.complexity,f.required,label(f.pass?'passed':'failed')]
+    : [file+' · '+f.name+' (L'+f.line+')',f.complexity,f.required,label(f.pass?'passed':'failed')]));
+  const complexities=files.flatMap(([,m])=>(m.functions || []).map(f=>f.complexity));
   return ['## 🧭 Cyclomatic Complexity · ' + label(files.length ? metric.status : metric?.status === 'skipped' ? 'skipped':'unavailable'),
-    rows.length + ' functions checked · Highest score **' + (rows.length ? Math.max(...rows.map(r=>r[1])) : '—') + '** · Project limit **' + (metric?.required ?? '—') + '**',
-    table(['File / Function','Complexity','Limit','Result'],rows.slice(0,100)),
+    rows.length + ' functions checked · Highest score **' + (complexities.length ? Math.max(...complexities) : '—') + '** · Project limit **' + (metric?.required ?? '—') + '**',
+    table(scoped ? ['File / Function','Scope','Complexity','Limit','Result'] : ['File / Function','Complexity','Limit','Result'],rows.slice(0,100)),
     '**Approximate risk ranges**',table(['🟢 Low','🟡 Moderate','🟠 High','🔴 Very high'],[['1–10','11–20','21–50','Over 50']]),
     '[Carnegie Mellon University, Software Engineering Institute (1997), p. 147](https://www.sei.cmu.edu/documents/1625/1997_002_001_16523.pdf)'].join('\n\n');
 }
@@ -2364,9 +2450,14 @@ function renderFinding(review) {
 
 function renderJavaScriptComments(source, model, head) {
   const summary = emptySummary(source.head || head);
-  Object.assign(summary,{runner:'Jest',success:source.success === true, files:source.modifiedFiles || [],
+  const changedFiles=source.changedFiles || source.modifiedFiles || [];
+  const relatedFiles=source.relatedFiles || [];
+  const relatedSet=new Set(relatedFiles);
+  const complexity=source.complexity && {...source.complexity,files:Object.fromEntries(Object.entries(source.complexity.files || {}).map(([file,metric])=>[file,{...metric,scope:relatedSet.has(file)?'Related':'Changed'}]))};
+  Object.assign(summary,{runner:'Jest',success:source.success === true, files:source.modifiedFiles || changedFiles,
+    changedFiles,relatedFiles,
     tests:source.skipped ? {status:'skipped'} : source.tests || summary.tests,
-    complexity:source.complexity, sonar:source.sonar, savedTests:source.savedTests,
+    complexity, sonar:source.sonar, savedTests:source.savedTests,
     audit:source.audit || summary.audit, errors:[...new Set(source.aiErrors || [])]});
   const measurements = source.coverage || {};
   const actual = measurements.statements?.pct ?? measurements.statements;
@@ -2374,9 +2465,13 @@ function renderJavaScriptComments(source, model, head) {
     ? source.coverageMet ? 'passed':'failed':'unavailable',
     required:measurements.required,metrics:{statements:{pct:actual}}, files:{},fileThresholds:{}};
   for (const [file,m] of Object.entries(source.fileStatus || {})) {
-    summary.coverage.files[file]={statements:{pct:m.actual},importance:m.importance,source:m.source};
+    summary.coverage.files[file]={statements:{pct:m.actual},importance:m.importance,source:m.source,scope:relatedSet.has(file)?'Related':'Changed'};
     summary.coverage.fileThresholds[file]=m.required ?? source.classifications?.[file]?.targetCoverage;
   }
+  summary.scopeReport=[
+    '**Changed files** · '+(changedFiles.length?changedFiles.map(safe).join(', '):'None'),
+    '**Related files included** · '+(relatedFiles.length?relatedFiles.map(safe).join(', '):'None')
+  ].join('\n');
   summary.coverage.overallStatus = Number.isFinite(actual) && Number.isFinite(measurements.required)
     ? actual >= measurements.required ? 'passed':'failed' : summary.coverage.status;
   const reviews=summary.files.map(file=>({file,...source.classifications?.[file]?.review}));
