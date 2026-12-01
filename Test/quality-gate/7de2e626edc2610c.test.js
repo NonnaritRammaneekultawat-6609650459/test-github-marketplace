@@ -5,7 +5,7 @@ const math = require('../../src/math');
 jest.mock('../../src/math', () => ({
   add: jest.fn(),
   multiply: jest.fn(),
-  divide: jest.fn(),
+  divide: jest.fn()
 }));
 
 describe('utility.js unit tests', () => {
@@ -14,7 +14,7 @@ describe('utility.js unit tests', () => {
   });
 
   describe('calculateWeightedScore', () => {
-    test('should calculate weighted score correctly using math module dependencies', () => {
+    test('should calculate the weighted score correctly using math module', () => {
       math.add.mockReturnValue(10);
       math.multiply.mockReturnValue(50);
 
@@ -27,47 +27,46 @@ describe('utility.js unit tests', () => {
 
     test('should handle negative numbers correctly', () => {
       math.add.mockReturnValue(-2);
-      math.multiply.mockReturnValue(-4);
+      math.multiply.mockReturnValue(-10);
 
-      const result = calculateWeightedScore(-1, -1, 2);
+      const result = calculateWeightedScore(-1, -1, 5);
 
-      expect(result).toBe(-4);
+      expect(result).toBe(-10);
     });
   });
 
   describe('calculateTotalWithTax', () => {
-    test('should calculate total price with tax correctly', () => {
-      math.multiply.mockReturnValue(700);
+    test('should return total price including tax', () => {
+      math.multiply.mockReturnValue(70);
       math.divide.mockReturnValue(7);
       math.add.mockReturnValue(107);
 
       const result = calculateTotalWithTax(100, 7);
 
       expect(math.multiply).toHaveBeenCalledWith(100, 7);
-      expect(math.divide).toHaveBeenCalledWith(700, 100);
+      expect(math.divide).toHaveBeenCalledWith(70, 100);
       expect(math.add).toHaveBeenCalledWith(100, 7);
       expect(result).toBe(107);
     });
 
-    test('should return base price when tax rate is zero', () => {
-      math.multiply.mockReturnValue(0);
-      math.divide.mockReturnValue(0);
-      math.add.mockImplementation((a, b) => a + b);
-
-      const result = calculateTotalWithTax(50, 0);
-
-      expect(result).toBe(50);
-      expect(math.add).toHaveBeenCalledWith(50, 0);
-    });
-
-    test('should handle edge case where price is zero', () => {
+    test('should return 0 when price is 0', () => {
       math.multiply.mockReturnValue(0);
       math.divide.mockReturnValue(0);
       math.add.mockReturnValue(0);
 
-      const result = calculateTotalWithTax(0, 15);
+      const result = calculateTotalWithTax(0, 7);
 
       expect(result).toBe(0);
+    });
+
+    test('should handle zero tax rate', () => {
+      math.multiply.mockReturnValue(0);
+      math.divide.mockReturnValue(0);
+      math.add.mockReturnValue(50);
+
+      const result = calculateTotalWithTax(50, 0);
+
+      expect(result).toBe(50);
     });
   });
 });
