@@ -2110,10 +2110,11 @@ function checks(head,installStatus,audit) {
     summary.coverageMet=Number(coverage.total?.statements?.pct)>=data.config.global;
     summary.fileStatus={};
     for (const file of data.modifiedFiles) {
-      const actual=coverage[path.resolve(file)]?.statements?.pct;
+      const measured=coverage[path.resolve(file)] || {};
+      const actual=measured.statements?.pct;
       const target=coverageTarget(data.config,file,data.classifications?.[file]);
       const pass=Number.isFinite(actual) && actual>=target.required;
-      summary.fileStatus[file]={actual,...target,pass};
+      summary.fileStatus[file]={actual,metrics:Object.fromEntries(['statements','branches','functions','lines'].map(key=>[key,measured[key]?.pct])),...target,pass};
       if (!pass) summary.coverageMet=false;
     }
     summary.complexity=measureFiles(data.modifiedFiles, file => fs.readFileSync(file,'utf8'), data.config);
@@ -2339,8 +2340,12 @@ function testReport(s, run, repo) {
   if (cases.length) sections.push(table(['Test case','Expected','Actual','Result','Failure details'], cases.slice(0,30).map(c => [c.name,c.expected,c.actual,label(c.status),c.detail])));
   if (s.runner === 'Jest' && coverage) {
     const pct = value => Number.isFinite(value) ? value + '%' : '—';
-    sections.push(table(['Coverage','Measured','Minimum','Result'],
-      [['Statements',pct(coverage.metrics?.statements?.pct),pct(coverage.required),label(coverage.overallStatus)]]));
+    const metricNames=['statements','branches','functions','lines'];
+    sections.push(table(['Coverage','Measured','Minimum','Gate result'],metricNames.map(key=>[
+      key[0].toUpperCase()+key.slice(1),pct(coverage.metrics?.[key]?.pct),
+      key==='statements'?pct(coverage.required):'—',
+      key==='statements'?label(coverage.overallStatus):'Informational; not gating'
+    ])));
     const rows = [];
     const failures = [];
     for (const [file, metric] of Object.entries(coverage.files).slice(0,30)) {
@@ -2349,14 +2354,15 @@ function testReport(s, run, repo) {
       const measured = Number.isFinite(actual) && Number.isFinite(required);
       const passed = measured && actual >= required;
       const importance = ({critical:'Critical',high:'High',medium:'Medium',low:'Low'})[metric.importance] || 'Unavailable';
+      const coverageMetrics=metricNames.map(key=>pct(metric[key]?.pct));
       rows.push(scopedCoverage
-        ? [file,metric.scope,importance,pct(actual),pct(required),metric.source,label(measured ? passed ? 'passed':'failed' : 'unavailable')]
-        : [file,importance,pct(actual),pct(required),metric.source,label(measured ? passed ? 'passed':'failed' : 'unavailable')]);
+        ? [file,metric.scope,importance,...coverageMetrics,pct(required),metric.source,label(measured ? passed ? 'passed':'failed' : 'unavailable')]
+        : [file,importance,...coverageMetrics,pct(required),metric.source,label(measured ? passed ? 'passed':'failed' : 'unavailable')]);
       if (measured && !passed) failures.push(file + ' is ' + Number((required-actual).toFixed(2)) + ' percentage points below its required coverage.');
     }
     if (rows.length) sections.push('### Coverage by file\n\n' + table(scopedCoverage
-      ? ['File','Scope','AI Importance','Measured','Required','Threshold Source','Result']
-      : ['File','AI Importance','Measured','Required','Threshold Source','Result'],rows));
+      ? ['File','Scope','AI Importance','Statements','Branches','Functions','Lines','Required Statements','Threshold Source','Gate result']
+      : ['File','AI Importance','Statements','Branches','Functions','Lines','Required Statements','Threshold Source','Gate result'],rows));
     if (failures.length) sections.push('**Blocking coverage conditions**\n\n' + bullets(failures));
   } else sections.push(table(['Coverage','Measured','Minimum','Result'], [
     ['Statements',coverage?.metrics?.statements?.pct == null ? '—' : coverage.metrics.statements.pct + '%',
@@ -2467,11 +2473,18 @@ function renderJavaScriptComments(source, model, head) {
     audit:source.audit || summary.audit, errors:[...new Set(source.aiErrors || [])]});
   const measurements = source.coverage || {};
   const actual = measurements.statements?.pct ?? measurements.statements;
+  const metrics=Object.fromEntries(['statements','branches','functions','lines'].map(key=>[
+    key,{pct:measurements[key]?.pct ?? measurements[key]}
+  ]));
   summary.coverage = {status:Number.isFinite(actual) || Object.values(source.fileStatus || {}).some(f=>Number.isFinite(f.actual))
     ? source.coverageMet ? 'passed':'failed':'unavailable',
-    required:measurements.required,metrics:{statements:{pct:actual}}, files:{},fileThresholds:{}};
+    required:measurements.required,metrics, files:{},fileThresholds:{}};
   for (const [file,m] of Object.entries(source.fileStatus || {})) {
-    summary.coverage.files[file]={statements:{pct:m.actual},importance:m.importance,source:m.source,scope:relatedSet.has(file)?'Related':'Changed'};
+    summary.coverage.files[file]={
+      statements:{pct:m.metrics?.statements ?? m.actual},
+      branches:{pct:m.metrics?.branches},functions:{pct:m.metrics?.functions},lines:{pct:m.metrics?.lines},
+      importance:m.importance,source:m.source,scope:relatedSet.has(file)?'Related':'Changed'
+    };
     summary.coverage.fileThresholds[file]=m.required ?? source.classifications?.[file]?.targetCoverage;
   }
   summary.scopeReport=[

@@ -68,6 +68,10 @@ when all tests pass. Failed tests remain failed even with 100% coverage. Missing
 coverage evidence is unavailable, never a pass. No assertions or app source are
 rewritten to obtain a passing result.
 
+JavaScript reports show statements, branches, functions and lines for the whole
+project and each analyzed file. Only statements are currently used for the configured
+coverage gate; the other three metrics are informational.
+
 Reports are saved under `coverage/quality-gate/`: `coverage-summary.json`, `lcov.info`,
 `index.html` and `result.json`. The workflow artifact includes these files. SonarCloud
 is optional for both JavaScript and AngularJS. Enable it in the UI and merge the
