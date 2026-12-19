@@ -25,7 +25,7 @@ jobs:
         with:
           project_type: angularjs
           test_source: generated
-          gemini_model: gemini-3.1-flash-lite
+          gemini_model: gemini-3.5-flash-lite
           phase: generate
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
           github_token: ${{ github.token }}
@@ -167,7 +167,7 @@ jobs:
         with:
           project_type: angularjs
           test_source: generated
-          gemini_model: gemini-3.1-flash-lite
+          gemini_model: gemini-3.5-flash-lite
           phase: report
           sonar_enabled: "true"
           github_token: ${{ github.token }}

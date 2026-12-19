@@ -129,7 +129,7 @@ Repository/organization policies หรือ branch protection อาจไม�
 with:
   project_type: javascript
   phase: generate
-  gemini_model: gemini-3.1-flash-lite
+  gemini_model: gemini-3.5-flash-lite
   gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
   github_token: ${{ github.token }}
 ```
@@ -170,7 +170,7 @@ HTTPS URL ต้องเป็นปลายทางสาธารณะ ไ
 | `ai_model` | ไม่มี | ชื่อโมเดลที่ผู้ใช้กำหนด มีลำดับเหนือ `gemini_model` |
 | `ai_api_url` | ไม่มี | HTTPS Chat Completions endpoint แบบเต็ม |
 | `ai_api_key` | ไม่มี | Key ของบริการ OpenAI-compatible ส่งผ่าน secret ใน generate |
-| `gemini_model` | `gemini-3.1-flash-lite` | ชื่อโมเดลสำหรับ Gemini |
+| `gemini_model` | `gemini-3.5-flash-lite` | ชื่อโมเดลสำหรับ Gemini |
 | `gemini_api_key` | ไม่มี | Key ของ Gemini ส่งผ่าน secret ใน generate |
 | `github_token` | `${{ github.token }}` | ใช้ GitHub API ตามสิทธิ์ของแต่ละ job |
 | `ai_timeout_seconds` / `ai_fallback_models` | ไม่ใช้ | รองรับชื่อ input เดิมแต่ไม่ใช้ค่า; ไม่กำหนดเวลาตัดคำขอ AI และไม่สลับโมเดล |
